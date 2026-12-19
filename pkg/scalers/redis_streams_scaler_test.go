@@ -168,6 +168,16 @@ type redisStreamsTestMetadata struct {
 	authParams map[string]string
 }
 
+func TestParseRedisStreamsMetadataGCPPodIdentity(t *testing.T) {
+	metadata := map[string]string{"stream": "mystream", "address": "10.0.0.1:6379"}
+
+	_, err := parseRedisStreamsMetadata(&scalersconfig.ScalerConfig{TriggerMetadata: metadata, PodIdentity: gcpPodIdentity})
+	assert.NoError(t, err)
+
+	_, err = parseRedisStreamsMetadata(&scalersconfig.ScalerConfig{TriggerMetadata: metadata, AuthParams: map[string]string{"password": "secret"}, PodIdentity: gcpPodIdentity})
+	assert.ErrorIs(t, err, ErrRedisGCPIncompatibleWithPassword)
+}
+
 func TestRedisStreamsGetMetricSpecForScaling(t *testing.T) {
 	type redisStreamsMetricIdentifier struct {
 		metadataTestData *redisStreamsTestMetadata

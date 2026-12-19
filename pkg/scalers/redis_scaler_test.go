@@ -2,11 +2,18 @@ package scalers
 
 import (
 	"context"
+	"errors"
+	"net"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/oauth2"
 
+	kedav1alpha1 "github.com/kedacore/keda/v2/apis/keda/v1alpha1"
 	"github.com/kedacore/keda/v2/pkg/scalers/scalersconfig"
 )
 
@@ -833,4 +840,111 @@ func TestParseRedisSentinelMetadata(t *testing.T) {
 			assert.Equal(t, c.wantMeta, meta)
 		})
 	}
+}
+
+var gcpPodIdentity = kedav1alpha1.AuthPodIdentity{Provider: kedav1alpha1.PodIdentityProviderGCP}
+
+func stubGCPTokenSource(t *testing.T, ts oauth2.TokenSource, err error) {
+	original := newGCPTokenSource
+	t.Cleanup(func() { newGCPTokenSource = original })
+	newGCPTokenSource = func(context.Context, ...string) (oauth2.TokenSource, error) { return ts, err }
+}
+
+func TestRedisParseMetadataGCPPodIdentity(t *testing.T) {
+	metadata := map[string]string{"listName": "mylist", "address": "10.0.0.1:6379"}
+
+	_, err := parseRedisMetadata(&scalersconfig.ScalerConfig{TriggerMetadata: metadata, PodIdentity: gcpPodIdentity})
+	assert.NoError(t, err)
+
+	_, err = parseRedisMetadata(&scalersconfig.ScalerConfig{TriggerMetadata: metadata, AuthParams: map[string]string{"password": "secret"}, PodIdentity: gcpPodIdentity})
+	assert.ErrorIs(t, err, ErrRedisGCPIncompatibleWithPassword)
+
+	_, err = parseRedisMetadata(&scalersconfig.ScalerConfig{TriggerMetadata: metadata, AuthParams: map[string]string{"password": "secret"}})
+	assert.NoError(t, err)
+}
+
+func TestNewRedisCredentialsProvider(t *testing.T) {
+	t.Run("provider none keeps static credentials", func(t *testing.T) {
+		provider, stop, err := newRedisCredentialsProvider(redisConnectionInfo{}, kedav1alpha1.AuthPodIdentity{})
+		require.NoError(t, err)
+		assert.Nil(t, provider)
+		assert.NotPanics(t, stop)
+	})
+
+	t.Run("gcp returns the token as the password", func(t *testing.T) {
+		stubGCPTokenSource(t, oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "fresh-token"}), nil)
+		provider, stop, err := newRedisCredentialsProvider(redisConnectionInfo{}, gcpPodIdentity)
+		require.NoError(t, err)
+		defer stop()
+
+		username, password, err := provider(context.Background())
+		require.NoError(t, err)
+		assert.Equal(t, "default", username)
+		assert.Equal(t, "fresh-token", password)
+	})
+
+	t.Run("gcp keeps a configured username", func(t *testing.T) {
+		stubGCPTokenSource(t, oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "fresh-token"}), nil)
+		provider, stop, err := newRedisCredentialsProvider(redisConnectionInfo{Username: "alice"}, gcpPodIdentity)
+		require.NoError(t, err)
+		defer stop()
+
+		username, _, err := provider(context.Background())
+		require.NoError(t, err)
+		assert.Equal(t, "alice", username)
+	})
+
+	t.Run("token source error", func(t *testing.T) {
+		expected := errors.New("no credentials")
+		stubGCPTokenSource(t, nil, expected)
+		_, stop, err := newRedisCredentialsProvider(redisConnectionInfo{}, gcpPodIdentity)
+		require.ErrorIs(t, err, expected)
+		assert.NotPanics(t, stop)
+	})
+}
+
+func TestRedisClientsSendGCPToken(t *testing.T) {
+	clients := map[string]func(context.Context, redisConnectionInfo) (func(), error){
+		"standalone": func(ctx context.Context, info redisConnectionInfo) (func(), error) {
+			_, stop, err := getRedisClient(ctx, info, 0, gcpPodIdentity)
+			return stop, err
+		},
+		"cluster": func(ctx context.Context, info redisConnectionInfo) (func(), error) {
+			_, stop, err := getRedisClusterClient(ctx, info, gcpPodIdentity)
+			return stop, err
+		},
+	}
+	for name, connect := range clients {
+		t.Run(name, func(t *testing.T) {
+			stubGCPTokenSource(t, oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "fresh-token"}), nil)
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer listener.Close()
+
+			received := make(chan string, 1)
+			go func() {
+				conn, acceptErr := listener.Accept()
+				if acceptErr != nil {
+					return
+				}
+				defer conn.Close()
+				buf := make([]byte, 1024)
+				n, _ := conn.Read(buf)
+				received <- string(buf[:n])
+			}()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_, _ = connect(ctx, redisConnectionInfo{Addresses: []string{listener.Addr().String()}})
+
+			assert.Contains(t, <-received, "fresh-token")
+		})
+	}
+}
+
+func TestRedisCloseFnStopsTokenSource(t *testing.T) {
+	stopped := 0
+	closeFn := newRedisCloseFn(redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"}), func() { stopped++ }, logr.Discard())
+	require.NoError(t, closeFn())
+	assert.Equal(t, 1, stopped)
 }

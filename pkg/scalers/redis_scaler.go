@@ -4,14 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 
 	"github.com/go-logr/logr"
 	"github.com/redis/go-redis/v9"
+	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/google"
 	v2 "k8s.io/api/autoscaling/v2"
 	"k8s.io/metrics/pkg/apis/external_metrics"
 
+	kedav1alpha1 "github.com/kedacore/keda/v2/apis/keda/v1alpha1"
 	"github.com/kedacore/keda/v2/pkg/scalers/scalersconfig"
 	"github.com/kedacore/keda/v2/pkg/util"
 )
@@ -21,6 +25,8 @@ const (
 	defaultActivationListLength = 0
 	defaultDBIdx                = 0
 	defaultEnableTLS            = false
+	gcpRedisUsername            = "default"
+	gcpCloudPlatformScope       = "https://www.googleapis.com/auth/cloud-platform"
 )
 
 var (
@@ -35,6 +41,9 @@ var (
 
 	// ErrRedisParse is returned when "listName" is missing from the config.
 	ErrRedisParse = errors.New("error parsing redis metadata")
+
+	// ErrRedisGCPIncompatibleWithPassword is returned when a password is set while podIdentity provider is gcp.
+	ErrRedisGCPIncompatibleWithPassword = errors.New("cannot set password when podIdentity provider is gcp")
 )
 
 type redisScaler struct {
@@ -71,6 +80,7 @@ type redisMetadata struct {
 	AuthParamEnableTLS   string              `keda:"name=tls,                  order=authParams, optional"`
 	ConnectionInfo       redisConnectionInfo `keda:"optional"`
 	triggerIndex         int
+	podIdentity          kedav1alpha1.AuthPodIdentity
 }
 
 func (rci *redisConnectionInfo) SetEnableTLS(metadataEnableTLS string, authParamEnableTLS string) error {
@@ -111,11 +121,12 @@ func (r *redisMetadata) Validate() error {
 	}
 
 	err = r.ConnectionInfo.SetEnableTLS(r.MetadataEnableTLS, r.AuthParamEnableTLS)
-	if err == nil {
-		r.MetadataEnableTLS, r.AuthParamEnableTLS = "", ""
+	if err != nil {
+		return err
 	}
+	r.MetadataEnableTLS, r.AuthParamEnableTLS = "", ""
 
-	return err
+	return validateRedisGCPCompatibility(r.ConnectionInfo, r.podIdentity)
 }
 
 // NewRedisScaler creates a new redisScaler
@@ -157,18 +168,12 @@ func NewRedisScaler(ctx context.Context, isClustered, isSentinel bool, config *s
 }
 
 func createClusteredRedisScaler(ctx context.Context, meta *redisMetadata, script string, metricType v2.MetricTargetType, logger logr.Logger) (Scaler, error) {
-	client, err := getRedisClusterClient(ctx, meta.ConnectionInfo)
+	client, stop, err := getRedisClusterClient(ctx, meta.ConnectionInfo, meta.podIdentity)
 	if err != nil {
 		return nil, fmt.Errorf("connection to redis cluster failed: %w", err)
 	}
 
-	closeFn := func() error {
-		if err := client.Close(); err != nil {
-			logger.Error(err, "error closing redis client")
-			return err
-		}
-		return nil
-	}
+	closeFn := newRedisCloseFn(client, stop, logger)
 
 	listLengthFn := func(ctx context.Context) (int64, error) {
 		cmd := client.Eval(ctx, script, []string{meta.ListName})
@@ -189,31 +194,25 @@ func createClusteredRedisScaler(ctx context.Context, meta *redisMetadata, script
 }
 
 func createSentinelRedisScaler(ctx context.Context, meta *redisMetadata, script string, metricType v2.MetricTargetType, logger logr.Logger) (Scaler, error) {
-	client, err := getRedisSentinelClient(ctx, meta.ConnectionInfo, meta.DatabaseIndex)
+	client, stop, err := getRedisSentinelClient(ctx, meta.ConnectionInfo, meta.DatabaseIndex, meta.podIdentity)
 	if err != nil {
 		return nil, fmt.Errorf("connection to redis sentinel failed: %w", err)
 	}
 
-	return createRedisScalerWithClient(client, meta, script, metricType, logger), nil
+	return createRedisScalerWithClient(client, stop, meta, script, metricType, logger), nil
 }
 
 func createRedisScaler(ctx context.Context, meta *redisMetadata, script string, metricType v2.MetricTargetType, logger logr.Logger) (Scaler, error) {
-	client, err := getRedisClient(ctx, meta.ConnectionInfo, meta.DatabaseIndex)
+	client, stop, err := getRedisClient(ctx, meta.ConnectionInfo, meta.DatabaseIndex, meta.podIdentity)
 	if err != nil {
 		return nil, fmt.Errorf("connection to redis failed: %w", err)
 	}
 
-	return createRedisScalerWithClient(client, meta, script, metricType, logger), nil
+	return createRedisScalerWithClient(client, stop, meta, script, metricType, logger), nil
 }
 
-func createRedisScalerWithClient(client *redis.Client, meta *redisMetadata, script string, metricType v2.MetricTargetType, logger logr.Logger) Scaler {
-	closeFn := func() error {
-		if err := client.Close(); err != nil {
-			logger.Error(err, "error closing redis client")
-			return err
-		}
-		return nil
-	}
+func createRedisScalerWithClient(client *redis.Client, stop func(), meta *redisMetadata, script string, metricType v2.MetricTargetType, logger logr.Logger) Scaler {
+	closeFn := newRedisCloseFn(client, stop, logger)
 
 	listLengthFn := func(ctx context.Context) (int64, error) {
 		cmd := client.Eval(ctx, script, []string{meta.ListName})
@@ -234,7 +233,8 @@ func createRedisScalerWithClient(client *redis.Client, meta *redisMetadata, scri
 }
 
 func parseRedisMetadata(config *scalersconfig.ScalerConfig) (*redisMetadata, error) {
-	meta := &redisMetadata{}
+	// podIdentity must be set before TypedConfig, which runs Validate.
+	meta := &redisMetadata{podIdentity: config.PodIdentity}
 	if err := config.TypedConfig(meta); err != nil {
 		return nil, fmt.Errorf("error parsing redis metadata: %w", err)
 	}
@@ -293,7 +293,58 @@ func validateRedisAddress(c *redisConnectionInfo) error {
 	return nil
 }
 
-func getRedisClusterClient(ctx context.Context, info redisConnectionInfo) (*redis.ClusterClient, error) {
+func validateRedisGCPCompatibility(connectionInfo redisConnectionInfo, podIdentity kedav1alpha1.AuthPodIdentity) error {
+	if podIdentity.Provider == kedav1alpha1.PodIdentityProviderGCP && connectionInfo.Password != "" {
+		return ErrRedisGCPIncompatibleWithPassword
+	}
+	return nil
+}
+
+var newGCPTokenSource = google.DefaultTokenSource
+
+// newRedisCredentialsProvider returns a nil provider unless podIdentity is gcp. stop releases the token source.
+func newRedisCredentialsProvider(info redisConnectionInfo, podIdentity kedav1alpha1.AuthPodIdentity) (provider func(context.Context) (string, string, error), stop func(), err error) {
+	stop = func() {}
+	if podIdentity.Provider != kedav1alpha1.PodIdentityProviderGCP {
+		return nil, stop, nil
+	}
+
+	// the source outlives any single request, so it is bound to the client's lifetime instead
+	ctx, cancel := context.WithCancel(context.Background())
+	var ts oauth2.TokenSource
+	ts, err = newGCPTokenSource(ctx, gcpCloudPlatformScope)
+	if err != nil {
+		cancel()
+		return nil, stop, fmt.Errorf("error creating gcp token source: %w", err)
+	}
+
+	username := info.Username
+	if username == "" {
+		username = gcpRedisUsername
+	}
+	provider = func(context.Context) (string, string, error) {
+		token, tokenErr := ts.Token()
+		if tokenErr != nil {
+			return "", "", tokenErr
+		}
+		return username, token.AccessToken, nil
+	}
+	return provider, cancel, nil
+}
+
+// newRedisCloseFn closes the client and releases the pod identity token source.
+func newRedisCloseFn(client io.Closer, stop func(), logger logr.Logger) func() error {
+	return func() error {
+		defer stop()
+		if err := client.Close(); err != nil {
+			logger.Error(err, "error closing redis client")
+			return err
+		}
+		return nil
+	}
+}
+
+func getRedisClusterClient(ctx context.Context, info redisConnectionInfo, podIdentity kedav1alpha1.AuthPodIdentity) (*redis.ClusterClient, func(), error) {
 	options := &redis.ClusterOptions{
 		Addrs:    info.Addresses,
 		Username: info.Username,
@@ -302,20 +353,28 @@ func getRedisClusterClient(ctx context.Context, info redisConnectionInfo) (*redi
 	if info.EnableTLS {
 		tlsConfig, err := util.NewTLSConfigWithPassword(info.Cert, info.Key, info.KeyPassword, info.Ca, info.UnsafeSsl)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		options.TLSConfig = tlsConfig
 	}
 
+	provider, stop, err := newRedisCredentialsProvider(info, podIdentity)
+	if err != nil {
+		return nil, nil, err
+	}
+	options.CredentialsProviderContext = provider
+
 	// confirm if connected
 	c := redis.NewClusterClient(options)
 	if err := c.Ping(ctx).Err(); err != nil {
-		return nil, err
+		_ = c.Close()
+		stop()
+		return nil, nil, err
 	}
-	return c, nil
+	return c, stop, nil
 }
 
-func getRedisSentinelClient(ctx context.Context, info redisConnectionInfo, dbIndex int) (*redis.Client, error) {
+func getRedisSentinelClient(ctx context.Context, info redisConnectionInfo, dbIndex int, podIdentity kedav1alpha1.AuthPodIdentity) (*redis.Client, func(), error) {
 	options := &redis.FailoverOptions{
 		Username:         info.Username,
 		Password:         info.Password,
@@ -328,20 +387,28 @@ func getRedisSentinelClient(ctx context.Context, info redisConnectionInfo, dbInd
 	if info.EnableTLS {
 		tlsConfig, err := util.NewTLSConfigWithPassword(info.Cert, info.Key, info.KeyPassword, info.Ca, info.UnsafeSsl)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		options.TLSConfig = tlsConfig
 	}
 
+	provider, stop, err := newRedisCredentialsProvider(info, podIdentity)
+	if err != nil {
+		return nil, nil, err
+	}
+	options.CredentialsProviderContext = provider
+
 	// confirm if connected
 	c := redis.NewFailoverClient(options)
 	if err := c.Ping(ctx).Err(); err != nil {
-		return nil, err
+		_ = c.Close()
+		stop()
+		return nil, nil, err
 	}
-	return c, nil
+	return c, stop, nil
 }
 
-func getRedisClient(ctx context.Context, info redisConnectionInfo, dbIndex int) (*redis.Client, error) {
+func getRedisClient(ctx context.Context, info redisConnectionInfo, dbIndex int, podIdentity kedav1alpha1.AuthPodIdentity) (*redis.Client, func(), error) {
 	options := &redis.Options{
 		Addr:     info.Addresses[0],
 		Username: info.Username,
@@ -351,16 +418,23 @@ func getRedisClient(ctx context.Context, info redisConnectionInfo, dbIndex int) 
 	if info.EnableTLS {
 		tlsConfig, err := util.NewTLSConfigWithPassword(info.Cert, info.Key, info.KeyPassword, info.Ca, info.UnsafeSsl)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		options.TLSConfig = tlsConfig
 	}
 
+	provider, stop, err := newRedisCredentialsProvider(info, podIdentity)
+	if err != nil {
+		return nil, nil, err
+	}
+	options.CredentialsProviderContext = provider
+
 	// confirm if connected
 	c := redis.NewClient(options)
-	err := c.Ping(ctx).Err()
-	if err != nil {
-		return nil, err
+	if err := c.Ping(ctx).Err(); err != nil {
+		_ = c.Close()
+		stop()
+		return nil, nil, err
 	}
-	return c, nil
+	return c, stop, nil
 }
